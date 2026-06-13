@@ -1,12 +1,16 @@
 import type { BrowserContext, Page, TestInfo } from '@playwright/test';
 import { CoverageReport } from 'monocart-coverage-reports';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 import {
+	addV8CoverageInBatches,
 	BY_SPEC_DIR,
 	coverageOptions,
 	COVERAGE_ENABLED,
+	mergeV8CoverageByUrl,
+	type V8CoverageEntry,
 	slugify,
 	specId,
 } from '../coverage-options';
@@ -65,8 +69,11 @@ export const v8CoverageFixtures = {
 			try {
 				const coverage = await page.coverage.stopJSCoverage();
 				if (coverage?.length) {
-					perSpecRaw.push(...coverage.map((entry) => structuredClone(entry)));
-					await sharedReport.add(coverage);
+					// Collapse the per-navigation duplicate scripts (resetOnNavigation:false)
+					// before they accumulate, so the worker heap / per-spec raw stay bounded.
+					const merged = mergeV8CoverageByUrl(coverage as V8CoverageEntry[]);
+					perSpecRaw.push(...merged.map((entry) => structuredClone(entry)));
+					await addV8CoverageInBatches(sharedReport, merged);
 				}
 			} catch {
 				// Page closed before collection — ignore.
@@ -76,26 +83,17 @@ export const v8CoverageFixtures = {
 			const spec = specId(testInfo);
 			const specDir = join(BY_SPEC_DIR, slugify(spec));
 			mkdirSync(specDir, { recursive: true });
+			// Stream one V8 entry per line (JSONL). A whole-array JSON.stringify of a
+			// navigation-heavy spec (signout + signin, resetOnNavigation:false) exceeds
+			// V8's ~512MB single-string cap and throws RangeError; per-entry serialization
+			// stays well under it and the file can grow unbounded.
 			// Unique per test so multiple tests in one spec file accumulate (don't clobber).
-			try {
-				writeFileSync(
-					join(specDir, `raw-${slugify(testInfo.testId)}.json`),
-					JSON.stringify(perSpecRaw),
-				);
-				writeFileSync(join(specDir, '.spec'), spec);
-			} catch (error) {
-				// V8 coverage entries include full script source text. Tests that navigate
-				// extensively (e.g. signout + signin in one test with resetOnNavigation:false)
-				// accumulate enough script entries that JSON.stringify hits V8's ~536MB string
-				// limit (RangeError: Invalid string length). The shard-level sharedReport
-				// already received the data above, so aggregate coverage is unaffected — only
-				// this test's per-spec impact map entry is dropped. Re-throw anything else: a
-				// real write failure (disk full, permissions) must not silently lose attribution.
-				if (!(error instanceof RangeError)) throw error;
-				console.warn(
-					`[coverage] per-spec raw write skipped for ${testInfo.titlePath.join(' > ')}: ${error.message}`,
-				);
-			}
+			const rawPath = join(specDir, `raw-${slugify(testInfo.testId)}.jsonl`);
+			const toJsonlLines = function* () {
+				for (const entry of perSpecRaw) yield `${JSON.stringify(entry)}\n`;
+			};
+			await pipeline(toJsonlLines(), createWriteStream(rawPath));
+			writeFileSync(join(specDir, '.spec'), spec);
 		}
 	},
 };
